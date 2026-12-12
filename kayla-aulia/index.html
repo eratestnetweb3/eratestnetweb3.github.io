@@ -288,6 +288,27 @@
   footer{text-align:center;color:var(--muted);padding:0 20px 44px;font-size:.92rem;line-height:1.6}
   footer .script{font-size:1.6rem;color:var(--pink-dark)}
 
+  /* ---------- music ---------- */
+  .music-hint{margin-top:10px;font-size:.95rem;font-weight:700;color:var(--pink-dark)}
+  .music-btn{
+    position:fixed;right:16px;z-index:60;
+    bottom:calc(16px + max(env(safe-area-inset-bottom,0px),var(--bottom-padding,0px)));
+    display:inline-flex;align-items:center;gap:10px;
+    background:var(--pink);color:#fff;border:2px solid var(--card);border-radius:999px;
+    padding:12px 18px;font-size:.95rem;font-weight:700;min-height:48px;
+    box-shadow:0 14px 30px rgba(232,62,114,.42),inset 0 -4px 0 rgba(0,0,0,.14);
+    transition:transform .15s ease;
+  }
+  .music-btn:hover{transform:translateY(-2px) rotate(-1deg)}
+  .music-btn:active{transform:scale(.96)}
+  .music-btn .eq{display:inline-flex;align-items:flex-end;gap:3px;height:16px}
+  .music-btn .eq i{display:block;width:4px;height:6px;border-radius:2px;background:#fff}
+  .music-btn.playing .eq i{animation:eqBounce .7s ease-in-out infinite alternate}
+  .music-btn.playing .eq i:nth-child(2){animation-delay:.18s}
+  .music-btn.playing .eq i:nth-child(3){animation-delay:.36s}
+  .music-btn.playing .eq i:nth-child(4){animation-delay:.09s}
+  @keyframes eqBounce{from{height:5px}to{height:16px}}
+
   #confetti{position:fixed;inset:0;pointer-events:none;z-index:50}
   .float-heart{position:fixed;z-index:49;pointer-events:none;animation:floatUp 1.6s ease-out forwards}
   .float-heart svg{fill:var(--pink);display:block}
@@ -327,6 +348,7 @@
     <a href="#surat" class="btn ghost" style="text-decoration:none;display:inline-flex;align-items:center">Langsung ke suratnya</a>
   </div>
   <p class="warn">Peringatan kecil: halaman ini mengandung kadar gemas di atas rata-rata.</p>
+  <p class="music-hint" id="musicHint">Sentuh layar sekali, musik ulang tahunnya langsung nyala.</p>
 </header>
 
 <svg class="wave" viewBox="0 0 1440 60" preserveAspectRatio="none" aria-hidden="true"><path d="M0,32 C240,64 480,0 720,32 C960,64 1200,0 1440,32 L1440,60 L0,60 Z"/></svg>
@@ -465,6 +487,11 @@
   <div class="script">sekali lagi, happy birthday Kayla Aulia!</div>
   Semoga tahun ini jadi tahun favoritmu sejauh ini.
 </footer>
+
+<button class="music-btn" id="musicBtn" type="button" aria-pressed="false" aria-label="Nyalakan musik ulang tahun">
+  <span class="eq" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+  <span id="musicLabel">Nyalakan musik</span>
+</button>
 
 <script>
 (function(){
@@ -708,6 +735,178 @@
   setTimeout(function(){
     burst(innerWidth*.5, innerHeight*.28, 70);
   }, 600);
+})();
+</script>
+
+<script>
+/* Musik ulang tahun instrumental, disintesis langsung dengan WebAudio
+   (melodi Happy Birthday tradisional, tanpa file lagu dari internet). */
+(function(){
+  "use strict";
+  var btn = document.getElementById("musicBtn");
+  var label = document.getElementById("musicLabel");
+  var hint = document.getElementById("musicHint");
+  var ctx = null, master = null;
+  var playing = false, started = false, userPaused = false;
+  var nextLoopAt = 0, scheduler = null;
+
+  var BEAT = 0.4; /* detik per ketukan, tempo ceria */
+  function freq(midi){ return 440 * Math.pow(2, (midi - 69) / 12); }
+
+  /* Melodi Happy Birthday di C mayor: [nada MIDI, lama ketukan], null = jeda */
+  var G4=67, A4=69, B4=71, C5=72, D5=74, E5=76, F5=77, G5=79;
+  var MELODY = [
+    [G4,.75],[G4,.25],[A4,1],[G4,1],[C5,1],[B4,2],[null,1],
+    [G4,.75],[G4,.25],[A4,1],[G4,1],[D5,1],[C5,2],[null,1],
+    [G4,.75],[G4,.25],[G5,1],[E5,1],[C5,1],[B4,1],[A4,2],[null,1],
+    [F5,.75],[F5,.25],[E5,1],[C5,1],[D5,1],[C5,3],[null,1.5]
+  ];
+  var LOOP_BEATS = MELODY.reduce(function(s,n){ return s + n[1]; }, 0);
+
+  /* Akor pengiring lembut: [mulai ketukan, [nada MIDI], lama ketukan] */
+  var C_CHORD=[48,52,55], G_CHORD=[43,47,50], F_CHORD=[41,45,48];
+  var PADS = [
+    [0,C_CHORD,4],[4,G_CHORD,2],
+    [7,C_CHORD,3],[10,G_CHORD,1],[11,C_CHORD,2],
+    [14,C_CHORD,4],[18,G_CHORD,1],[19,F_CHORD,2],
+    [22,F_CHORD,1],[23,C_CHORD,2],[25,G_CHORD,1],[26,C_CHORD,3]
+  ];
+
+  function ensureCtx(){
+    if (ctx) return;
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    ctx = new AC();
+    master = ctx.createGain();
+    master.gain.value = 0.9;
+    var comp = ctx.createDynamicsCompressor();
+    master.connect(comp);
+    comp.connect(ctx.destination);
+  }
+
+  function playNote(midi, at, durBeats){
+    var dur = durBeats * BEAT;
+    /* nada utama ala kotak musik */
+    var osc = ctx.createOscillator(), g = ctx.createGain();
+    osc.type = "triangle";
+    osc.frequency.value = freq(midi);
+    g.gain.setValueAtTime(0, at);
+    g.gain.linearRampToValueAtTime(0.24, at + 0.015);
+    g.gain.exponentialRampToValueAtTime(0.001, at + dur + 0.25);
+    osc.connect(g); g.connect(master);
+    osc.start(at); osc.stop(at + dur + 0.3);
+    /* kilau oktaf di atasnya */
+    var osc2 = ctx.createOscillator(), g2 = ctx.createGain();
+    osc2.type = "sine";
+    osc2.frequency.value = freq(midi + 12);
+    g2.gain.setValueAtTime(0, at);
+    g2.gain.linearRampToValueAtTime(0.07, at + 0.01);
+    g2.gain.exponentialRampToValueAtTime(0.001, at + dur + 0.15);
+    osc2.connect(g2); g2.connect(master);
+    osc2.start(at); osc2.stop(at + dur + 0.2);
+  }
+
+  function playPad(chord, at, durBeats){
+    var dur = durBeats * BEAT;
+    chord.forEach(function(midi){
+      var osc = ctx.createOscillator(), g = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.value = freq(midi + 12);
+      g.gain.setValueAtTime(0, at);
+      g.gain.linearRampToValueAtTime(0.045, at + 0.12);
+      g.gain.setValueAtTime(0.045, at + Math.max(dur - 0.15, 0.12));
+      g.gain.linearRampToValueAtTime(0, at + dur + 0.1);
+      osc.connect(g); g.connect(master);
+      osc.start(at); osc.stop(at + dur + 0.15);
+    });
+    /* petikan bass di awal akor */
+    var bass = ctx.createOscillator(), bg = ctx.createGain();
+    bass.type = "sine";
+    bass.frequency.value = freq(chord[0]);
+    bg.gain.setValueAtTime(0, at);
+    bg.gain.linearRampToValueAtTime(0.14, at + 0.02);
+    bg.gain.exponentialRampToValueAtTime(0.001, at + Math.min(dur, 1.2));
+    bass.connect(bg); bg.connect(master);
+    bass.start(at); bass.stop(at + Math.min(dur, 1.2) + 0.05);
+  }
+
+  function scheduleLoop(at){
+    var t = at;
+    MELODY.forEach(function(n){
+      if (n[0] !== null) playNote(n[0], t, n[1]);
+      t += n[1] * BEAT;
+    });
+    PADS.forEach(function(p){ playPad(p[1], at + p[0] * BEAT, p[2]); });
+    nextLoopAt = at + LOOP_BEATS * BEAT;
+    if (!scheduler){
+      /* Penjadwal mengikuti jam AudioContext, jadi saat dijeda (suspend)
+         loop ikut membeku dan tidak akan dobel saat dilanjutkan. */
+      scheduler = setInterval(function(){
+        if (!ctx || ctx.state !== "running" || !started || !nextLoopAt) return;
+        if (ctx.currentTime >= nextLoopAt - 0.2){
+          scheduleLoop(nextLoopAt < ctx.currentTime - 0.1 ? ctx.currentTime + 0.06 : nextLoopAt);
+        }
+      }, 200);
+    }
+  }
+
+  function updateUI(){
+    btn.classList.toggle("playing", playing);
+    btn.setAttribute("aria-pressed", playing ? "true" : "false");
+    btn.setAttribute("aria-label", playing ? "Jeda musik ulang tahun" : "Nyalakan musik ulang tahun");
+    label.textContent = playing ? "Musik nyala" : (started ? "Musik dijeda" : "Nyalakan musik");
+    if (hint){
+      hint.textContent = playing
+        ? "Musik ulang tahunnya sudah nyala. Tombol musiknya ada di pojok kanan bawah kalau mau dijeda."
+        : "Sentuh layar sekali, musik ulang tahunnya langsung nyala.";
+    }
+  }
+
+  function startMusic(){
+    ensureCtx();
+    if (!ctx) return;
+    var p = ctx.resume();
+    function afterResume(){
+      if (ctx.state === "running"){
+        if (!started){
+          started = true;
+          scheduleLoop(ctx.currentTime + 0.06);
+        }
+        playing = true;
+      } else {
+        playing = false; /* autoplay diblokir browser, tunggu sentuhan pertama */
+      }
+      updateUI();
+    }
+    if (p && p.then) p.then(afterResume, afterResume);
+    else afterResume();
+  }
+
+  function pauseMusic(){
+    userPaused = true;
+    playing = false;
+    if (ctx) ctx.suspend();
+    updateUI();
+  }
+
+  btn.addEventListener("click", function(){
+    if (playing) pauseMusic();
+    else { userPaused = false; startMusic(); }
+  });
+
+  /* Sentuhan/klik/ketukan pertama di mana saja langsung menyalakan musik */
+  function firstInteraction(e){
+    if (playing || userPaused) return;
+    if (e.target && e.target.closest && e.target.closest("#musicBtn")) return;
+    startMusic();
+  }
+  document.addEventListener("pointerdown", firstInteraction, true);
+  document.addEventListener("touchstart", firstInteraction, {capture:true, passive:true});
+  document.addEventListener("keydown", firstInteraction, true);
+
+  /* Coba autoplay begitu halaman dibuka */
+  updateUI();
+  startMusic();
 })();
 </script>
 </body>
